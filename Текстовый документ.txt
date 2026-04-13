@@ -1,0 +1,539 @@
+import asyncio
+import sqlite3
+import os
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import Message, CallbackQuery, FSInputFile
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+
+# ========== КОНФИГ ==========
+BOT_TOKEN = "8639526889:AAG0FgBdccZe34nf0k3NBhOAT-aXcAwu-Mg"
+ADMIN_IDS = [1320819190]  # замените на ваш Telegram ID
+
+# ========== БД ==========
+conn = sqlite3.connect('shop.db')
+cursor = conn.cursor()
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    price REAL NOT NULL,
+    description TEXT,
+    photo_file_id TEXT
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS cart (
+    user_id INTEGER,
+    product_id INTEGER,
+    quantity INTEGER DEFAULT 1,
+    FOREIGN KEY(product_id) REFERENCES products(id)
+)
+''')
+
+conn.commit()
+
+# ========== FSM состояния для админки ==========
+class AddProduct(StatesGroup):
+    name = State()
+    price = State()
+    desc = State()
+    photo = State()
+
+class EditProduct(StatesGroup):
+    select = State()
+    field = State()
+    new_value = State()
+
+# ========== Инициализация бота ==========
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+# ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
+def get_products():
+    cursor.execute("SELECT id, name, price, description, photo_file_id FROM products")
+    return cursor.fetchall()
+
+def get_product(product_id):
+    cursor.execute("SELECT id, name, price, description, photo_file_id FROM products WHERE id=?", (product_id,))
+    return cursor.fetchone()
+
+def get_product_index(product_id):
+    """Возвращает индекс товара в списке (0-based)"""
+    products = get_products()
+    for i, p in enumerate(products):
+        if p[0] == product_id:
+            return i
+    return -1
+
+def add_to_cart(user_id, product_id):
+    cursor.execute("SELECT quantity FROM cart WHERE user_id=? AND product_id=?", (user_id, product_id))
+    row = cursor.fetchone()
+    if row:
+        cursor.execute("UPDATE cart SET quantity = quantity + 1 WHERE user_id=? AND product_id=?", (user_id, product_id))
+    else:
+        cursor.execute("INSERT INTO cart (user_id, product_id) VALUES (?,?)", (user_id, product_id))
+    conn.commit()
+
+def get_cart(user_id):
+    cursor.execute('''
+        SELECT products.id, products.name, products.price, cart.quantity 
+        FROM cart JOIN products ON cart.product_id = products.id
+        WHERE cart.user_id=?
+    ''', (user_id,))
+    return cursor.fetchall()
+
+def clear_cart(user_id):
+    cursor.execute("DELETE FROM cart WHERE user_id=?", (user_id,))
+    conn.commit()
+
+# ========== КЛАВИАТУРЫ ==========
+def main_menu(user_id):
+    kb = [
+        [types.KeyboardButton(text="🛍 Каталог")],
+        [types.KeyboardButton(text="🛒 Корзина")],
+        [types.KeyboardButton(text="📦 Мои заказы")]
+    ]
+    if user_id in ADMIN_IDS:
+        kb.append([types.KeyboardButton(text="⚙️ Админ-панель")])
+    return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def product_buttons(product_id, total_products):
+    """Кнопки для товара: В корзину + Назад/Вперед"""
+    buttons = []
+    
+    # Навигационные кнопки
+    nav_buttons = []
+    current_index = get_product_index(product_id)
+    
+    if current_index > 0:
+        nav_buttons.append(types.InlineKeyboardButton(text="◀️ Назад", callback_data="prev_product"))
+    if current_index < total_products - 1:
+        nav_buttons.append(types.InlineKeyboardButton(text="Вперед ▶️", callback_data="next_product"))
+    
+    if nav_buttons:
+        buttons.append(nav_buttons)
+    
+    # Кнопка добавления в корзину
+    buttons.append([types.InlineKeyboardButton(text="🛒 В корзину", callback_data=f"add_{product_id}")])
+    
+    # Кнопка возврата в каталог (если нужно)
+    buttons.append([types.InlineKeyboardButton(text="📋 Весь каталог", callback_data="catalog_list")])
+    
+    return types.InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def admin_panel():
+    return types.InlineKeyboardMarkup(inline_keyboard=[
+        [types.InlineKeyboardButton(text="➕ Добавить товар", callback_data="admin_add")],
+        [types.InlineKeyboardButton(text="✏️ Редактировать товар", callback_data="admin_edit_list")],
+        [types.InlineKeyboardButton(text="❌ Удалить товар", callback_data="admin_del_list")],
+        [types.InlineKeyboardButton(text="📦 Заказы", callback_data="admin_orders")]
+    ])
+
+def product_list_for_edit(products):
+    kb = []
+    for p in products:
+        kb.append([types.InlineKeyboardButton(text=f"{p[1]} — {p[2]}₽", callback_data=f"edit_{p[0]}")])
+    kb.append([types.InlineKeyboardButton(text="◀️ Назад", callback_data="admin_back")])
+    return types.InlineKeyboardMarkup(inline_keyboard=kb)
+
+def product_list_for_delete(products):
+    kb = []
+    for p in products:
+        kb.append([types.InlineKeyboardButton(text=f"❌ {p[1]}", callback_data=f"del_{p[0]}")])
+    kb.append([types.InlineKeyboardButton(text="◀️ Назад", callback_data="admin_back")])
+    return types.InlineKeyboardMarkup(inline_keyboard=kb)
+
+def catalog_list_buttons():
+    """Кнопка для возврата к первому товару из списка"""
+    return types.InlineKeyboardMarkup(inline_keyboard=[
+        [types.InlineKeyboardButton(text="🛍 Смотреть каталог", callback_data="catalog")]
+    ])
+
+# ========== ОТПРАВКА ТОВАРА С НОМЕРОМ ==========
+async def send_product(message_or_call, product_id):
+    """Универсальная функция отправки товара с индикацией номера"""
+    product = get_product(product_id)
+    if not product:
+        await message_or_call.answer("Товар не найден")
+        return
+    
+    id, name, price, desc, photo = product
+    products = get_products()
+    total = len(products)
+    current_index = get_product_index(id)
+    
+    text = f"📦 <b>{name}</b>\n\n"
+    text += f"📝 {desc}\n\n"
+    text += f"💰 Цена: {price} ₽\n\n"
+    text += f"<i>Товар {current_index + 1} из {total}</i>"
+    
+    # Определяем, откуда пришел вызов (из сообщения или callback)
+    if isinstance(message_or_call, CallbackQuery):
+        msg = message_or_call.message
+        if photo:
+            await msg.edit_media(
+                media=types.InputMediaPhoto(media=photo, caption=text, parse_mode="HTML"),
+                reply_markup=product_buttons(id, total)
+            )
+        else:
+            await msg.edit_text(text, parse_mode="HTML", reply_markup=product_buttons(id, total))
+        await message_or_call.answer()
+    else:
+        if photo:
+            await message_or_call.answer_photo(
+                photo=photo, 
+                caption=text, 
+                parse_mode="HTML", 
+                reply_markup=product_buttons(id, total)
+            )
+        else:
+            await message_or_call.answer(
+                text, 
+                parse_mode="HTML", 
+                reply_markup=product_buttons(id, total)
+            )
+
+# ========== ХЕНДЛЕРЫ ==========
+@dp.message(Command("start"))
+async def start(message: Message):
+    await message.answer(
+        "Добро пожаловать в магазин!\n\n"
+        "🛍 Каталог - посмотреть товары\n"
+        "🛒 Корзина - оформить заказ\n"
+        "📦 Мои заказы - история покупок",
+        reply_markup=main_menu(message.from_user.id)
+    )
+
+@dp.message(F.text == "🛍 Каталог")
+async def catalog(message: Message):
+    products = get_products()
+    if not products:
+        await message.answer("Товаров пока нет.")
+        return
+    # Показываем первый товар
+    await send_product(message, products[0][0])
+
+@dp.callback_query(F.data == "catalog")
+async def catalog_callback(call: CallbackQuery):
+    products = get_products()
+    if not products:
+        await call.message.answer("Каталог пуст")
+        return
+    await send_product(call, products[0][0])
+
+@dp.callback_query(F.data == "catalog_list")
+async def catalog_list_callback(call: CallbackQuery):
+    """Показывает список всех товаров для быстрого перехода"""
+    products = get_products()
+    if not products:
+        await call.message.answer("Каталог пуст")
+        return
+    
+    text = "📋 <b>Наши товары:</b>\n\n"
+    for i, p in enumerate(products):
+        text += f"{i+1}. {p[1]} — {p[2]} ₽\n"
+    
+    # Создаем кнопки для быстрого перехода
+    kb = []
+    for p in products[:10]:  # не более 10 кнопок, чтобы не ломать интерфейс
+        kb.append([types.InlineKeyboardButton(text=p[1], callback_data=f"goto_{p[0]}")])
+    kb.append([types.InlineKeyboardButton(text="◀️ Назад к просмотру", callback_data="catalog")])
+    
+    await call.message.edit_text(
+        text, 
+        parse_mode="HTML", 
+        reply_markup=types.InlineKeyboardMarkup(inline_keyboard=kb)
+    )
+    await call.answer()
+
+@dp.callback_query(F.data == "prev_product")
+async def prev_product(call: CallbackQuery):
+    """Переход к предыдущему товару"""
+    # Получаем текущий product_id из сообщения (нужно сохранять в данных)
+    # Проще: берем текущий товар из БД и ищем предыдущий
+    products = get_products()
+    if not products:
+        await call.answer("Каталог пуст")
+        return
+    
+    # Ищем текущий товар по тексту сообщения (костыль, но работает)
+    # В реальном проекте лучше хранить state
+    current_text = call.message.caption or call.message.text
+    for p in products:
+        if p[1] in current_text:
+            current_index = get_product_index(p[0])
+            prev_index = current_index - 1
+            if prev_index >= 0:
+                await send_product(call, products[prev_index][0])
+            return
+    
+    # Если не нашли, показываем первый
+    await send_product(call, products[0][0])
+
+@dp.callback_query(F.data == "next_product")
+async def next_product(call: CallbackQuery):
+    """Переход к следующему товару"""
+    products = get_products()
+    if not products:
+        await call.answer("Каталог пуст")
+        return
+    
+    current_text = call.message.caption or call.message.text
+    for p in products:
+        if p[1] in current_text:
+            current_index = get_product_index(p[0])
+            next_index = current_index + 1
+            if next_index < len(products):
+                await send_product(call, products[next_index][0])
+            return
+    
+    await send_product(call, products[0][0])
+
+@dp.callback_query(F.data.startswith("goto_"))
+async def goto_product(call: CallbackQuery):
+    """Переход к конкретному товару из списка"""
+    product_id = int(call.data.split("_")[1])
+    await send_product(call, product_id)
+
+@dp.callback_query(F.data.startswith("add_"))
+async def add_to_cart_callback(call: CallbackQuery):
+    product_id = int(call.data.split("_")[1])
+    add_to_cart(call.from_user.id, product_id)
+    await call.answer("✅ Товар добавлен в корзину!", show_alert=True)
+
+@dp.message(F.text == "🛒 Корзина")
+async def show_cart(message: Message):
+    cart = get_cart(message.from_user.id)
+    if not cart:
+        await message.answer("🛒 Корзина пуста.\n\nДобавьте товары через каталог.")
+        return
+    
+    text = "🛒 <b>Ваша корзина:</b>\n\n"
+    total = 0
+    for item in cart:
+        text += f"📦 {item[1]} x{item[3]} = {item[2] * item[3]} ₽\n"
+        total += item[2] * item[3]
+    text += f"\n<b>💰 Итого: {total} ₽</b>"
+    
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[
+        [types.InlineKeyboardButton(text="✅ Оформить заказ", callback_data="checkout")],
+        [types.InlineKeyboardButton(text="🗑 Очистить корзину", callback_data="clear_cart")]
+    ])
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+@dp.callback_query(F.data == "checkout")
+async def checkout(call: CallbackQuery):
+    cart = get_cart(call.from_user.id)
+    if not cart:
+        await call.answer("Корзина пуста", show_alert=True)
+        return
+    
+    order_text = f"🆕 <b>Новый заказ!</b>\n\n"
+    order_text += f"👤 От: {call.from_user.full_name}\n"
+    order_text += f"🆔 ID: {call.from_user.id}\n"
+    if call.from_user.username:
+        order_text += f"📱 @{call.from_user.username}\n"
+    order_text += f"\n📦 <b>Состав заказа:</b>\n"
+    
+    total = 0
+    for item in cart:
+        order_text += f"• {item[1]} x{item[3]} = {item[2] * item[3]} ₽\n"
+        total += item[2] * item[3]
+    order_text += f"\n💰 <b>Сумма: {total} ₽</b>"
+    
+    for admin in ADMIN_IDS:
+        await bot.send_message(admin, order_text, parse_mode="HTML")
+    
+    clear_cart(call.from_user.id)
+    await call.message.edit_text("✅ Заказ оформлен!\n\nСпасибо за покупку! С вами свяжется администратор.")
+    await call.answer()
+
+@dp.callback_query(F.data == "clear_cart")
+async def clear_cart_callback(call: CallbackQuery):
+    clear_cart(call.from_user.id)
+    await call.message.edit_text("🗑 Корзина очищена.")
+    await call.answer()
+
+@dp.message(F.text == "📦 Мои заказы")
+async def my_orders(message: Message):
+    # Здесь можно реализовать историю заказов
+    await message.answer(
+        "📦 Здесь будет история ваших заказов.\n\n"
+        "Пока эта функция в разработке. Все ваши заказы приходят администратору."
+    )
+
+# ========== АДМИН-ПАНЕЛЬ ==========
+@dp.message(F.text == "⚙️ Админ-панель")
+async def admin_panel_handler(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("⛔ У вас нет доступа к админ-панели.")
+        return
+    await message.answer("⚙️ <b>Админ-панель</b>\n\nВыберите действие:", parse_mode="HTML", reply_markup=admin_panel())
+
+@dp.callback_query(F.data == "admin_back")
+async def admin_back(call: CallbackQuery):
+    await call.message.edit_text("⚙️ <b>Админ-панель</b>\n\nВыберите действие:", parse_mode="HTML", reply_markup=admin_panel())
+
+@dp.callback_query(F.data == "admin_add")
+async def add_product_start(call: CallbackQuery, state: FSMContext):
+    await call.message.answer("➕ <b>Добавление товара</b>\n\nВведите название товара:", parse_mode="HTML")
+    await state.set_state(AddProduct.name)
+    await call.answer()
+
+@dp.message(AddProduct.name)
+async def add_product_name(message: Message, state: FSMContext):
+    await state.update_data(name=message.text)
+    await message.answer("💰 Введите цену (только число, например: 599 или 1299.50):")
+    await state.set_state(AddProduct.price)
+
+@dp.message(AddProduct.price)
+async def add_product_price(message: Message, state: FSMContext):
+    try:
+        price = float(message.text.replace(',', '.'))
+        await state.update_data(price=price)
+        await message.answer("📝 Введите описание товара:")
+        await state.set_state(AddProduct.desc)
+    except:
+        await message.answer("❌ Ошибка! Введите число. Например: 599 или 1299.50")
+
+@dp.message(AddProduct.desc)
+async def add_product_desc(message: Message, state: FSMContext):
+    await state.update_data(desc=message.text)
+    await message.answer("🖼 Теперь отправьте ФОТО товара\n\nИли отправьте слово 'пропустить' (без кавычек), если фото не нужно:")
+    await state.set_state(AddProduct.photo)
+
+@dp.message(AddProduct.photo)
+async def add_product_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    photo_id = None
+    
+    if message.photo:
+        photo_id = message.photo[-1].file_id
+    elif message.text and message.text.lower() == "пропустить":
+        photo_id = None
+    else:
+        await message.answer("❌ Отправьте фото или напишите 'пропустить'")
+        return
+
+    cursor.execute(
+        "INSERT INTO products (name, price, description, photo_file_id) VALUES (?,?,?,?)",
+        (data['name'], data['price'], data['desc'], photo_id)
+    )
+    conn.commit()
+    
+    await message.answer("✅ <b>Товар успешно добавлен!</b>", parse_mode="HTML")
+    await state.clear()
+
+@dp.callback_query(F.data == "admin_edit_list")
+async def edit_list(call: CallbackQuery):
+    products = get_products()
+    if not products:
+        await call.message.answer("📭 Нет товаров для редактирования")
+        return
+    await call.message.edit_text("✏️ <b>Выберите товар для редактирования:</b>", parse_mode="HTML", reply_markup=product_list_for_edit(products))
+
+@dp.callback_query(F.data.startswith("edit_"))
+async def edit_product_select(call: CallbackQuery, state: FSMContext):
+    product_id = int(call.data.split("_")[1])
+    await state.update_data(edit_id=product_id)
+    
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[
+        [types.InlineKeyboardButton(text="✏️ Название", callback_data="edit_field_name")],
+        [types.InlineKeyboardButton(text="💰 Цена", callback_data="edit_field_price")],
+        [types.InlineKeyboardButton(text="📝 Описание", callback_data="edit_field_desc")],
+        [types.InlineKeyboardButton(text="🖼 Фото", callback_data="edit_field_photo")],
+        [types.InlineKeyboardButton(text="◀️ Назад", callback_data="admin_edit_list")]
+    ])
+    await call.message.edit_text("✏️ <b>Что хотите изменить?</b>", parse_mode="HTML", reply_markup=kb)
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("edit_field_"))
+async def edit_field(call: CallbackQuery, state: FSMContext):
+    field = call.data.split("_")[2]
+    await state.update_data(edit_field=field)
+    
+    field_names = {
+        "name": "новое название",
+        "price": "новую цену (число)",
+        "desc": "новое описание",
+        "photo": "новое фото"
+    }
+    
+    await call.message.answer(f"📝 Введите {field_names.get(field, 'значение')}:")
+    await state.set_state(EditProduct.new_value)
+    await call.answer()
+
+@dp.message(EditProduct.new_value)
+async def save_edit(message: Message, state: FSMContext):
+    data = await state.get_data()
+    product_id = data['edit_id']
+    field = data['edit_field']
+    new_value = message.text
+
+    if field == "price":
+        try:
+            new_value = float(new_value.replace(',', '.'))
+        except:
+            await message.answer("❌ Цена должна быть числом. Попробуйте снова:")
+            return
+    elif field == "photo":
+        if message.photo:
+            new_value = message.photo[-1].file_id
+        else:
+            await message.answer("❌ Отправьте фото")
+            return
+
+    if field == "name":
+        cursor.execute("UPDATE products SET name=? WHERE id=?", (new_value, product_id))
+    elif field == "price":
+        cursor.execute("UPDATE products SET price=? WHERE id=?", (new_value, product_id))
+    elif field == "desc":
+        cursor.execute("UPDATE products SET description=? WHERE id=?", (new_value, product_id))
+    elif field == "photo":
+        cursor.execute("UPDATE products SET photo_file_id=? WHERE id=?", (new_value, product_id))
+    
+    conn.commit()
+    await message.answer("✅ <b>Товар успешно обновлен!</b>", parse_mode="HTML")
+    await state.clear()
+
+@dp.callback_query(F.data == "admin_del_list")
+async def delete_list(call: CallbackQuery):
+    products = get_products()
+    if not products:
+        await call.message.answer("📭 Нет товаров для удаления")
+        return
+    await call.message.edit_text("❌ <b>Выберите товар для удаления:</b>", parse_mode="HTML", reply_markup=product_list_for_delete(products))
+
+@dp.callback_query(F.data.startswith("del_"))
+async def delete_product(call: CallbackQuery):
+    product_id = int(call.data.split("_")[1])
+    cursor.execute("DELETE FROM products WHERE id=?", (product_id,))
+    cursor.execute("DELETE FROM cart WHERE product_id=?", (product_id,))
+    conn.commit()
+    await call.message.edit_text("✅ <b>Товар удален!</b>", parse_mode="HTML")
+    await call.answer()
+
+@dp.callback_query(F.data == "admin_orders")
+async def admin_orders(call: CallbackQuery):
+    await call.message.answer(
+        "📦 <b>Заказы</b>\n\n"
+        "При оформлении заказа клиентом, вы получаете уведомление в этот чат.\n\n"
+        "Для полноценной истории заказов нужно создать отдельную таблицу в БД.",
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+# ========== ЗАПУСК ==========
+async def main():
+    print("✅ Бот запущен и готов к работе!")
+    print(f"👤 Админ ID: {ADMIN_IDS}")
+    print("=" * 30)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
